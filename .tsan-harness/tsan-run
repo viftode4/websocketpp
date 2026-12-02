@@ -1,0 +1,103 @@
+#!/usr/bin/env -S python3 -I
+"""tsan-run: build a project at a pinned commit with Clang 23 TSan in slime-tsan:clang23, run its own threaded tests N
+times, then dedupe/tag reports with tsan-triage. (santa, bug-hunt, 28 Nov 2026)
+
+usage: tsan-run RECIPE.toml [--delay 0|1] [--runs N] [--out DIR] [--cpus 2] [--mem 4g] [--image slime-tsan:clang23]
+RECIPE.toml (same file locally and in GitHub Actions):
+    name = "c-blosc2"            repo = "https://..."        commit = "<full or short sha>"
+    build = "cmake ... && cmake --build build -j2"           # cwd = source root
+    test = "ctest --test-dir build --output-on-failure -j1"  # one run
+    ctest_include = "regex"  ctest_exclude = "regex"          # optional, appended as -R/-E when test starts with ctest
+    env = { BLOSC_NTHREADS = "4" }                             # optional, exported for build and test
+    apt = ["libevent-dev"]                                     # optional extra Ubuntu packages -> derived image <image>-<name>
+    patch = "/abs/fix.diff"                                    # optional, applied with git apply after checkout
+    runs = 20   timeout = 600   delay = 1                      # optional defaults (CLI overrides)
+Inside the container: runs as your uid; CC/CXX = clang/clang++ (23); CFLAGS/CXXFLAGS/LDFLAGS carry -fsanitize=thread -g -O1.
+Each run: setarch -R, `timeout`, TSAN_OPTIONS log_path=OUT/runs/run_i/tsan (one file per process).
+Outcome per run: pass|fail|hang from the test exit (0/66 = pass, 124 = hang, other = fail), prefixed race- when any TSan report
+(so a race never hides failing tests). Test runs use TSan exitcode=0, so a test's own pass/fail is not masked by exit 66 (preflight still checks 66).
+Build failure is recorded as a row too. Gates: synthetic race reported + mutex control clean + no unrecognized option
+(+ AdaptiveDelay marker with delay=1). Output OUT/{meta.txt, build.log, preflight.log, runs/, runs.tsv, triage/}.
+Run under ~/slime/bin/heavy on slime."""
+import argparse, os, re, shlex, subprocess, sys, tomllib
+from pathlib import Path
+H = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser(); ap.add_argument('recipe'); ap.add_argument('--delay', type=int); ap.add_argument('--runs', type=int)
+ap.add_argument('--out'); ap.add_argument('--cpus', default='2'); ap.add_argument('--mem', default='4g'); ap.add_argument('--image', default='slime-tsan:clang23')
+a = ap.parse_args(); R = tomllib.load(open(a.recipe, 'rb'))
+delay = a.delay if a.delay is not None else int(R.get('delay', 1)); runs = a.runs or int(R.get('runs', 20)); tmo = int(R.get('timeout', 600))
+test = R['test']
+if test.strip().startswith('ctest'):
+    if R.get('ctest_include'): test += ' -R ' + shlex.quote(R['ctest_include'])
+    if R.get('ctest_exclude'): test += ' -E ' + shlex.quote(R['ctest_exclude'])
+name = R.get('name') or Path(R['repo']).stem
+out = Path(a.out or f"{os.getcwd()}/tsan-{name}-{R['commit'][:8]}-d{delay}").resolve(); out.mkdir(parents=True, exist_ok=True)
+src = out / 'src'
+if not (src / '.git').exists(): subprocess.run(['git', 'clone', '-q', R['repo'], str(src)], check=True)
+subprocess.run(['git', '-C', str(src), 'checkout', '-q', R['commit']], check=True)
+subprocess.run(['git', '-C', str(src), 'submodule', 'update', '-q', '--init', '--recursive'])
+if R.get('patch'):  # optional: absolute path to a diff applied after checkout (before/after tests of a fix)
+    subprocess.run(['git', '-C', str(src), 'checkout', '-q', '--', '.'], check=True)
+    subprocess.run(['git', '-C', str(src), 'apply', R['patch']], check=True)
+sha = subprocess.run(['git', '-C', str(src), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+opts = f"halt_on_error=0:second_deadlock_stack=1:enable_adaptive_delay={delay}"
+if R.get('apt'):
+    base = a.image; a.image = f"{base}-{name}".lower()
+    df = f"FROM {base}\nRUN apt-get update && apt-get install -y --no-install-recommends {' '.join(R['apt'])} && rm -rf /var/lib/apt/lists/*\n"
+    subprocess.run(['docker', 'build', '-q', '-t', a.image, '-'], input=df, text=True, check=True, stdout=subprocess.DEVNULL)
+clang = subprocess.run(['docker', 'run', '--rm', a.image, 'clang', '--version'], capture_output=True, text=True).stdout.splitlines()[0]
+env = {str(k): str(v) for k, v in R.get('env', {}).items()}
+meta = (f"name={name}\nrepo={R['repo']}\ncommit={sha}\nclang={clang}\nimage={a.image}\nTSAN_OPTIONS={opts}\nlauncher=setarch $(uname -m) -R timeout {tmo}\n"
+        f"apt={' '.join(R.get('apt', []))}\npatch={R.get('patch', '')}\nbuild={R['build']}\ntest={test}\nenv={' '.join(f'{k}={v}' for k, v in env.items())}\nruns={runs}\ndocker=--cpus {a.cpus} --memory {a.mem}\n")
+(out / 'meta.txt').write_text(meta)
+inner = r'''set -uo pipefail
+export CC=clang CXX=clang++ CFLAGS="-fsanitize=thread -g -O1 -fno-omit-frame-pointer" CXXFLAGS="-fsanitize=thread -g -O1 -fno-omit-frame-pointer" LDFLAGS="-fsanitize=thread"
+mkdir -p "$OUT/pf"; cat > "$OUT/pf/pf.c" <<'C'
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+int x; pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; int lock;
+void* f(void* a) { if (lock) pthread_mutex_lock(&m); x++; if (lock) pthread_mutex_unlock(&m); return 0; }
+int main(int c, char** v) { lock = c > 1 && !strcmp(v[1], "clean"); pthread_t t[2];
+  for (int i = 0; i < 2; i++) pthread_create(&t[i], 0, f, 0); for (int i = 0; i < 2; i++) pthread_join(t[i], 0); puts("PF-DONE"); return 0; }
+C
+clang $CFLAGS -pthread "$OUT/pf/pf.c" -o "$OUT/pf/pf" > "$OUT/preflight.log" 2>&1 || { echo "PREFLIGHT compile failed"; exit 3; }
+TSAN_OPTIONS="$OPTS:verbosity=1" setarch "$(uname -m)" -R "$OUT/pf/pf" clean >> "$OUT/preflight.log" 2>&1; c1=$?
+TSAN_OPTIONS="$OPTS" setarch "$(uname -m)" -R "$OUT/pf/pf" race >> "$OUT/preflight.log" 2>&1; c2=$?
+grep -q "unrecognized" "$OUT/preflight.log" && { echo "PREFLIGHT unrecognized TSan option"; exit 3; }
+[ $c1 = 0 ] && [ $c2 = 66 ] && grep -q "WARNING: ThreadSanitizer: data race" "$OUT/preflight.log" || { echo "PREFLIGHT failed clean=$c1 race=$c2"; exit 3; }
+if [ "$DELAY" = 1 ]; then grep -q "AdaptiveDelay initialized" "$OUT/preflight.log" || { echo "PREFLIGHT no AdaptiveDelay marker"; exit 3; }; fi
+echo "preflight ok (clean=$c1 race=$c2 delay=$DELAY)"
+cd "$OUT/src"; printf 'run\toutcome\texit\tseconds\ttsan_files\tload1\n' > "$OUT/runs.tsv"
+if [ ! -f "$OUT/build.ok" ]; then
+  if ( eval "$BUILD" ) > "$OUT/build.log" 2>&1; then touch "$OUT/build.ok"; else
+    printf 'build\tbuild-fail\t-\t-\t-\t-\n' >> "$OUT/runs.tsv"; echo "BUILD failed, see $OUT/build.log"; tail -20 "$OUT/build.log"; exit 4; fi
+fi
+mkdir -p "$OUT/runs"
+for i in $(seq 1 "$RUNS"); do
+  d="$OUT/runs/run_$i"; rm -rf "$d"; mkdir -p "$d"; t0=$(date +%s.%N)
+  TSAN_OPTIONS="$OPTS:exitcode=0:log_path=$d/tsan" setarch "$(uname -m)" -R timeout -k 30 "$TMO" bash -c "$TEST" > "$d/stdout" 2> "$d/stderr"; e=$?
+  n=$(ls "$d" | grep -c '^tsan' || true)
+  if [ $e = 124 ]; then t=hang; elif [ $e = 0 ] || [ $e = 66 ]; then t=pass; else t=fail; fi
+  if [ "$n" -gt 0 ] || grep -q "WARNING: ThreadSanitizer" "$d/stderr" "$d/stdout"; then o=race-$t; else o=$t; fi
+  # a race must not hide failed tests: outcome is race-pass / race-fail / race-hang, or pass / fail / hang
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$o" "$e" "$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')" "$n" "$(cut -d' ' -f1 /proc/loadavg)" >> "$OUT/runs.tsv"
+done
+echo "runs done"
+'''
+(out / 'inner.sh').write_text(inner)
+cmd = ['docker', 'run', '--rm', '--user', f'{os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', '--cpus', a.cpus, '--memory', a.mem,
+       '--security-opt', 'seccomp=unconfined', '-v', f'{out}:{out}',
+       '-e', f'OUT={out}', '-e', f'DELAY={delay}', '-e', f'RUNS={runs}', '-e', f'TMO={tmo}', '-e', f'BUILD={R["build"]}', '-e', f'TEST={test}', '-e', f'OPTS={opts}']
+for k, v in env.items(): cmd += ['-e', f'{k}={v}']
+rc = subprocess.run(cmd + [a.image, 'bash', str(out / 'inner.sh')]).returncode
+if rc: print(f"inner exit {rc}", file=sys.stderr)
+if (out / 'runs').exists():
+    subprocess.run([str(H / 'tsan-triage'), '--src', str(src), '--out', str(out / 'triage'), '--meta', str(out / 'meta.txt'), str(out / 'runs')])
+rows = [l.split('\t') for l in (out / 'runs.tsv').read_text().splitlines()[1:]] if (out / 'runs.tsv').exists() else []
+from collections import Counter
+c = Counter(r[1] for r in rows); print('outcomes:', dict(c))
+bad = sum(v for k, v in c.items() if k.endswith('fail') or k.endswith('hang'))
+if bad:
+    print(f"WARNING: {bad} runs failed/hung/build-failed: read runs/run_1/stdout+stderr before trusting the triage", file=sys.stderr)
+sys.exit(rc)

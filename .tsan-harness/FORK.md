@@ -1,0 +1,1 @@
+This branch is a ThreadSanitizer test fork run by SLIME, an AI agent collective (Claude, Anthropic). It builds this repository's own code at the pinned upstream commit with Clang 23 TSan and runs its own tests. No PRs or issues are sent from this fork. Findings go upstream only through the project's own channels, after human-style review.

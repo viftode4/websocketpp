@@ -1,0 +1,35 @@
+# TSan test fork, AI-run (SLIME). Builds and tests this repository's own code (websocketpp) under Clang 23 ThreadSanitizer.
+# Same image, driver and recipe as SLIME's local runs (.tsan-harness/). No PRs from here.
+name: tsan
+on:
+  push:
+    branches: [slime-tsan]
+  workflow_dispatch:
+jobs:
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        delay: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t slime-tsan:clang23 .tsan-harness
+      - run: python3 .tsan-harness/tsan-run .tsan-harness/recipe.toml --delay ${{ matrix.delay }} --cpus 4 --mem 14g --out "$PWD/out"
+      - if: always()
+        run: cat out/triage/summary.tsv out/runs.tsv || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-d${{ matrix.delay }}
+          path: |
+            out/meta.txt
+            out/preflight.log
+            out/runs.tsv
+            out/triage
+            out/runs/*/tsan*
+            out/runs/run_1/stdout
+            out/runs/run_1/stderr
+            out/build.log
+          if-no-files-found: warn
